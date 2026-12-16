@@ -1,0 +1,71 @@
+import os, sys, re, json, time, subprocess
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+from google import genai
+from google.genai import types
+
+if len(sys.argv) < 2:
+    print("Usage: python3 solve_chart.py '<CHART_URL>'")
+    sys.exit(1)
+
+CHART_URL = sys.argv[1].strip()
+GITHUB_USER = "24f3003274-RISHABH"
+GITHUB_REPO = "ga6-chart-agent"
+REPO_DIR = Path.home() / "ga6-agent" / "repo"
+
+client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+def read_number(date_code, img_bytes):
+    prompt = f"Read ONLY the exact whole-dollar integer shown next to '{date_code} · USD'. Return ONLY the digits (example: 67400)."
+    resp = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=[prompt, types.Part.from_bytes(data=img_bytes, mime_type="image/png")],
+    )
+    return int(re.sub(r"[^\d]", "", resp.text.strip()))
+
+def main():
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.goto(CHART_URL, wait_until="networkidle")
+        time.sleep(2)
+
+        body = page.inner_text("body")
+        m = re.search(r"Assignment ID:\s*([a-f0-9]+)", body)
+        assignment_id = m.group(1) if m else "530f83b331901701b9244325"
+        print(f"Assignment ID: {assignment_id}")
+
+        values = {}
+        for i in range(1, 13):
+            code = f"D{i:02d}"
+            page.locator(f"button:has-text('{code}')").first.click()
+            time.sleep(0.5)
+            img = page.screenshot(full_page=True)
+            val = read_number(code, img)
+            values[code] = val
+            print(f"  {code}: {val}")
+
+        browser.close()
+
+    report = {"assignment": assignment_id, "values": values}
+    (REPO_DIR / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (REPO_DIR / "README.md").write_text(
+        f"# GA6 Daily Revenue Report\n\nExact daily revenue (`D01`–`D12`) for assignment `{assignment_id}` extracted via Playwright and Gemini vision OCR. Reproducible script is in `extract.txt`.\n",
+        encoding="utf-8",
+    )
+    (REPO_DIR / "extract.txt").write_text(Path(__file__).read_text(encoding="utf-8"), encoding="utf-8")
+
+    old_csv = REPO_DIR / "data.csv"
+    if old_csv.exists():
+        old_csv.unlink()
+
+    subprocess.run(["git", "add", "-A"], cwd=REPO_DIR, check=True)
+    subprocess.run(["git", "commit", "-m", f"Add report.json for {assignment_id}"], cwd=REPO_DIR, check=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=REPO_DIR, check=True)
+
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_DIR, text=True).strip()
+    print("\nPASTE THIS PERMALINK INTO GA6:")
+    print(f"https://github.com/{GITHUB_USER}/{GITHUB_REPO}/blob/{sha}/report.json")
+
+if __name__ == "__main__":
+    main()
